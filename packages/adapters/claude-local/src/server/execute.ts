@@ -33,6 +33,11 @@ import {
 } from "./parse.js";
 import { resolveClaudeDesiredSkillNames } from "./skills.js";
 import { isBedrockModelId } from "./models.js";
+import {
+  loadSubscriptionPool,
+  selectBestSubscription,
+  findSubscriptionById,
+} from "./subscription-pool.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 
@@ -82,6 +87,7 @@ interface ClaudeRuntimeConfig {
   timeoutSec: number;
   graceSec: number;
   extraArgs: string[];
+  selectedSubscriptionId: string | null;
 }
 
 function buildLoginResult(input: {
@@ -252,6 +258,29 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     env.PAPERCLIP_API_KEY = authToken;
   }
 
+  // --- Subscription rotation ---
+  // If CLAUDE_CONFIG_DIR is already explicitly set in adapter config, skip rotation.
+  // Otherwise, try to select the best subscription from the pool.
+  let selectedSubscriptionId: string | null = null;
+  const hasExplicitConfigDir = hasNonEmptyEnvValue(env, "CLAUDE_CONFIG_DIR");
+  if (!hasExplicitConfigDir) {
+    try {
+      const pool = await loadSubscriptionPool();
+      if (pool.length > 0) {
+        const selection = await selectBestSubscription(pool);
+        if (selection.ok) {
+          env.CLAUDE_CONFIG_DIR = selection.selected.subscription.configDir;
+          selectedSubscriptionId = selection.selected.subscription.id;
+        }
+        // If !selection.ok, we leave CLAUDE_CONFIG_DIR unset (uses default ~/.claude).
+        // The error will surface via quota display — we don't block the run here since
+        // the default subscription may still work.
+      }
+    } catch {
+      // Pool loading or selection failed — fall through to default behavior.
+    }
+  }
+
   const runtimeEnv = ensurePathInEnv({ ...process.env, ...env });
   await ensureCommandResolvable(command, cwd, runtimeEnv);
   const resolvedCommand = await resolveCommandForLogs(command, cwd, runtimeEnv);
@@ -281,6 +310,7 @@ async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<Cl
     timeoutSec,
     graceSec,
     extraArgs,
+    selectedSubscriptionId,
   };
 }
 
@@ -354,6 +384,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     timeoutSec,
     graceSec,
     extraArgs,
+    selectedSubscriptionId,
   } = runtimeConfig;
   const effectiveEnv = Object.fromEntries(
     Object.entries({ ...process.env, ...env }).filter(
@@ -364,6 +395,23 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const skillsDir = await buildSkillsDir(config);
 
   const runtimeSessionParams = parseObject(runtime.sessionParams);
+  const runtimeSessionSubscriptionId = asString(runtimeSessionParams.subscriptionId, "");
+  const effectiveSubscriptionId = selectedSubscriptionId || runtimeSessionSubscriptionId || null;
+
+  // If resuming a session that was on a specific subscription, override
+  // CLAUDE_CONFIG_DIR to match. This preserves session continuity.
+  if (runtimeSessionSubscriptionId && !selectedSubscriptionId && !env.CLAUDE_CONFIG_DIR) {
+    try {
+      const pool = await loadSubscriptionPool();
+      const sub = findSubscriptionById(pool, runtimeSessionSubscriptionId);
+      if (sub?.enabled) {
+        env.CLAUDE_CONFIG_DIR = sub.configDir;
+      }
+    } catch {
+      // Ignore — will use default config dir.
+    }
+  }
+
   const runtimeSessionId = asString(runtimeSessionParams.sessionId, runtime.sessionId ?? "");
   const runtimeSessionCwd = asString(runtimeSessionParams.cwd, "");
   const canResumeSession =
@@ -585,6 +633,7 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         ...(workspaceId ? { workspaceId } : {}),
         ...(workspaceRepoUrl ? { repoUrl: workspaceRepoUrl } : {}),
         ...(workspaceRepoRef ? { repoRef: workspaceRepoRef } : {}),
+        ...(effectiveSubscriptionId ? { subscriptionId: effectiveSubscriptionId } : {}),
       } as Record<string, unknown>)
       : null;
     const clearSessionForMaxTurns = isClaudeMaxTurnsResult(parsed);

@@ -86,6 +86,7 @@ export function billingTypeDisplayName(billingType: BillingType): string {
 export function quotaSourceDisplayName(source: string): string {
   const map: Record<string, string> = {
     "anthropic-oauth": "Anthropic OAuth",
+    "anthropic-oauth-pool": "Subscription Pool",
     "claude-cli": "Claude CLI",
     "bedrock": "AWS Bedrock",
     "codex-rpc": "Codex app server",

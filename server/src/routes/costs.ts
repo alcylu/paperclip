@@ -20,6 +20,10 @@ import {
 import { assertBoard, assertCompanyAccess, getActorInfo } from "./authz.js";
 import { fetchAllQuotaWindows } from "../services/quota-windows.js";
 import { badRequest } from "../errors.js";
+import {
+  loadSubscriptionPool,
+  getAllSubscriptionQuotas,
+} from "@paperclipai/adapter-claude-local/server";
 
 export function costRoutes(db: Db) {
   const router = Router();
@@ -205,6 +209,26 @@ export function costRoutes(db: Db) {
     }
     const results = await fetchAllQuotaWindows();
     res.json(results);
+  });
+
+  // --- Claude subscription pool management ---
+
+  router.get("/companies/:companyId/costs/claude-subscriptions", async (req, res) => {
+    const companyId = req.params.companyId as string;
+    assertCompanyAccess(req, companyId);
+    assertBoard(req);
+    const company = await companies.getById(companyId);
+    if (!company) {
+      res.status(404).json({ error: "Company not found" });
+      return;
+    }
+    const pool = await loadSubscriptionPool();
+    if (pool.length === 0) {
+      res.json({ configured: false, subscriptions: [] });
+      return;
+    }
+    const snapshots = await getAllSubscriptionQuotas(pool);
+    res.json({ configured: true, subscriptions: snapshots });
   });
 
   router.get("/companies/:companyId/budgets/overview", async (req, res) => {
