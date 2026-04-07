@@ -11,6 +11,7 @@ export {
   getQuotaWindows,
   readClaudeAuthStatus,
   readClaudeToken,
+  readClaudeTokenFromFile,
   fetchClaudeQuota,
   fetchClaudeCliQuota,
   captureClaudeCliUsageText,
@@ -19,6 +20,15 @@ export {
   fetchWithTimeout,
   claudeConfigDir,
 } from "./quota.js";
+export {
+  loadSubscriptionPool,
+  selectBestSubscription,
+  getAllSubscriptionQuotas,
+  findSubscriptionById,
+  type SubscriptionEntry,
+  type SubscriptionQuotaSnapshot,
+  type SubscriptionSelectionResult,
+} from "./subscription-pool.js";
 import type { AdapterSessionCodec } from "@paperclipai/adapter-utils";
 
 function readNonEmptyString(value: unknown): string | null {

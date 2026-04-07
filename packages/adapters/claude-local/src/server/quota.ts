@@ -85,7 +85,7 @@ function trimToLatestUsagePanel(text: string): string | null {
   return tail;
 }
 
-async function readClaudeTokenFromFile(credPath: string): Promise<string | null> {
+export async function readClaudeTokenFromFile(credPath: string): Promise<string | null> {
   let raw: string;
   try {
     raw = await fs.readFile(credPath, "utf8");
@@ -485,6 +485,50 @@ export async function getQuotaWindows(): Promise<ProviderQuotaResult> {
     return { provider: "anthropic", source: "bedrock", ok: true, windows: [] };
   }
 
+  // Check for subscription pool — if configured, show quota for all subscriptions.
+  // Use dynamic import to avoid circular dependency (subscription-pool imports from quota).
+  try {
+    const { loadSubscriptionPool, getAllSubscriptionQuotas } = await import("./subscription-pool.js");
+    const pool = await loadSubscriptionPool();
+    if (pool.length > 0) {
+      const snapshots = await getAllSubscriptionQuotas(pool);
+      if (snapshots.length > 0) {
+        const poolWindows: QuotaWindow[] = [];
+        const poolErrors: string[] = [];
+        for (const snap of snapshots) {
+          if (snap.error) {
+            poolErrors.push(`${snap.label}: ${snap.error}`);
+          }
+          for (const w of snap.windows) {
+            poolWindows.push({
+              ...w,
+              label: `${snap.label} — ${w.label}`,
+            });
+          }
+        }
+        if (poolWindows.length > 0) {
+          return {
+            provider: "anthropic",
+            source: "anthropic-oauth-pool",
+            ok: true,
+            windows: poolWindows,
+          };
+        }
+        if (poolErrors.length > 0) {
+          return {
+            provider: "anthropic",
+            ok: false,
+            error: `subscription pool: ${poolErrors.join("; ")}`,
+            windows: [],
+          };
+        }
+      }
+    }
+  } catch {
+    // Pool loading failed — fall through to single-subscription behavior.
+  }
+
+  // Single-subscription fallback (original behavior).
   const authStatus = await readClaudeAuthStatus();
   const authDescription = describeClaudeSubscriptionAuth(authStatus);
   const token = await readClaudeToken();
