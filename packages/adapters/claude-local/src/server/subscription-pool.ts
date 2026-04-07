@@ -1,8 +1,13 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import type { QuotaWindow } from "@paperclipai/adapter-utils";
 import { readClaudeTokenFromFile, fetchClaudeQuota, toPercent } from "./quota.js";
+
+const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
 // Types
@@ -102,12 +107,33 @@ export async function loadSubscriptionPool(): Promise<SubscriptionEntry[]> {
 // Token reading for a specific config dir
 // ---------------------------------------------------------------------------
 
+async function readTokenFromKeychain(configDir: string): Promise<string | null> {
+  if (process.platform !== "darwin") return null;
+  try {
+    const hash = createHash("sha256").update(configDir).digest("hex").slice(0, 8);
+    const service = `Claude Code-credentials-${hash}`;
+    const { stdout } = await execFileAsync("security", [
+      "find-generic-password", "-s", service, "-w",
+    ], { timeout: 5000 });
+    const parsed = JSON.parse(stdout.trim());
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const oauth = (parsed as Record<string, unknown>)["claudeAiOauth"];
+    if (typeof oauth !== "object" || oauth === null) return null;
+    const token = (oauth as Record<string, unknown>)["accessToken"];
+    return typeof token === "string" && token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
 export async function readTokenForConfigDir(configDir: string): Promise<string | null> {
+  // Try credential files first (legacy / file-based auth).
   for (const filename of [".credentials.json", "credentials.json"]) {
     const token = await readClaudeTokenFromFile(path.join(configDir, filename));
     if (token) return token;
   }
-  return null;
+  // Fall back to macOS keychain (modern Claude CLI stores tokens here).
+  return readTokenFromKeychain(configDir);
 }
 
 // ---------------------------------------------------------------------------
