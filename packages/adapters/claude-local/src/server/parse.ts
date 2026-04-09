@@ -42,6 +42,23 @@ export function parseClaudeStreamJson(stdout: string) {
       finalResult = event;
       sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
     }
+
+    // Capture rate_limit_event so subscription rotation can detect it.
+    // Claude emits this instead of a "result" when a session/weekly limit is hit.
+    if (type === "rate_limit_event" && !finalResult) {
+      const info = parseObject(event.rate_limit_info);
+      const status = asString(info.status, "");
+      if (status === "rejected") {
+        finalResult = {
+          type: "result",
+          subtype: "error_rate_limit",
+          is_error: true,
+          session_id: asString(event.session_id, sessionId ?? ""),
+          result: `Rate limit: ${asString(info.rateLimitType, "unknown")} limit reached`,
+        };
+        sessionId = asString(event.session_id, sessionId ?? "") || sessionId;
+      }
+    }
   }
 
   if (!finalResult) {
@@ -165,6 +182,22 @@ export function isClaudeMaxTurnsResult(parsed: Record<string, unknown> | null | 
 
   const resultText = asString(parsed.result, "").trim();
   return /max(?:imum)?\s+turns?/i.test(resultText);
+}
+
+export function isClaudeRateLimitError(parsed: Record<string, unknown> | null | undefined): boolean {
+  if (!parsed) return false;
+
+  const subtype = asString(parsed.subtype, "").trim().toLowerCase();
+  if (subtype === "error_rate_limit" || subtype === "rate_limit") return true;
+
+  const resultText = asString(parsed.result, "").trim();
+  const allMessages = [resultText, ...extractClaudeErrorMessages(parsed)]
+    .map((msg) => msg.trim())
+    .filter(Boolean);
+
+  return allMessages.some((msg) =>
+    /hit your limit|reached your.*limit|usage limit|rate.?limit|over.?(?:capacity|quota)|quota.*exhaust|too many requests|out of (?:usage|capacity)/i.test(msg),
+  );
 }
 
 export function isClaudeUnknownSessionError(parsed: Record<string, unknown>): boolean {

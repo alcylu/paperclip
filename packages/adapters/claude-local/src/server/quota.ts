@@ -190,10 +190,14 @@ function formatExtraUsageLabel(extraUsage: AnthropicExtraUsage): string | null {
   return `${formatCurrencyAmount(usedCredits, extraUsage.currency)} / ${formatCurrencyAmount(monthlyLimit, extraUsage.currency)}`;
 }
 
-/** Convert a 0-1 utilization fraction to a 0-100 integer percent. Returns null for null/undefined input. */
+/** Convert a utilization value to a 0-100 integer percent. Returns null for null/undefined input.
+ *  Handles both 0-1 fractions (legacy) and 0-100 percentages (current Anthropic API). */
 export function toPercent(utilization: number | null | undefined): number | null {
   if (utilization == null) return null;
-  return Math.min(100, Math.round(utilization * 100));
+  // Anthropic API returns 0-100 percentages. Values > 1 are already percentages;
+  // values in 0-1 range are treated as fractions for backwards compatibility.
+  const pct = utilization > 1 ? utilization : utilization * 100;
+  return Math.min(100, Math.round(pct));
 }
 
 /** fetch with an abort-based timeout so a hanging provider api doesn't block the response indefinitely */
