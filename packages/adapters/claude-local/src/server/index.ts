@@ -5,6 +5,7 @@ export {
   parseClaudeStreamJson,
   describeClaudeFailure,
   isClaudeMaxTurnsResult,
+  isClaudeRateLimitError,
   isClaudeUnknownSessionError,
 } from "./parse.js";
 export {
@@ -25,6 +26,7 @@ export {
   selectBestSubscription,
   getAllSubscriptionQuotas,
   findSubscriptionById,
+  invalidateSubscriptionCache,
   type SubscriptionEntry,
   type SubscriptionQuotaSnapshot,
   type SubscriptionSelectionResult,

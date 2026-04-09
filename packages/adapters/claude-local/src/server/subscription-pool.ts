@@ -10,6 +10,29 @@ import { readClaudeTokenFromFile, fetchClaudeQuota, toPercent } from "./quota.js
 const execFileAsync = promisify(execFile);
 
 // ---------------------------------------------------------------------------
+// Per-subscription quota cache — avoids hammering the Anthropic usage API
+// ---------------------------------------------------------------------------
+
+const QUOTA_CACHE_TTL_MS = 5 * 60_000; // 5 minutes — avoid IP-level rate limiting from Cloudflare
+
+interface CachedQuota {
+  snapshot: SubscriptionQuotaSnapshot;
+  fetchedAt: number;
+}
+
+const quotaCache = new Map<string, CachedQuota>();
+
+// ---------------------------------------------------------------------------
+// Time-based rotation — rotate subscriptions every 30 minutes
+// ---------------------------------------------------------------------------
+
+const ROTATION_INTERVAL_MS = 30 * 60_000; // 30 minutes
+
+// Auth validation cache — avoids running `claude auth status` on every agent run
+const AUTH_CACHE_TTL_MS = 10 * 60_000; // 10 minutes
+const authCache = new Map<string, { valid: boolean; checkedAt: number }>();
+
+// ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
 
@@ -137,6 +160,68 @@ export async function readTokenForConfigDir(configDir: string): Promise<string |
 }
 
 // ---------------------------------------------------------------------------
+// Subscription validation — checks auth + quota availability
+// ---------------------------------------------------------------------------
+
+async function checkSubscriptionAuth(entry: SubscriptionEntry): Promise<boolean> {
+  const cached = authCache.get(entry.id);
+  if (cached && Date.now() - cached.checkedAt < AUTH_CACHE_TTL_MS) {
+    return cached.valid;
+  }
+
+  try {
+    const { stdout } = await execFileAsync("claude", ["auth", "status"], {
+      env: { ...process.env, CLAUDE_CONFIG_DIR: entry.configDir },
+      timeout: 5000,
+      maxBuffer: 1024 * 1024,
+    });
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    const valid = parsed.loggedIn === true;
+    authCache.set(entry.id, { valid, checkedAt: Date.now() });
+    return valid;
+  } catch {
+    authCache.set(entry.id, { valid: false, checkedAt: Date.now() });
+    return false;
+  }
+}
+
+/** Validate a subscription is usable: logged in AND has quota remaining.
+ *  If the quota API is rate-limited (429), we assume available — better to
+ *  try and fail than to skip a perfectly good subscription. */
+async function validateSubscription(entry: SubscriptionEntry): Promise<{
+  valid: boolean;
+  fiveHourPercent: number;
+  reason?: string;
+}> {
+  // Step 1: auth check
+  const loggedIn = await checkSubscriptionAuth(entry);
+  if (!loggedIn) return { valid: false, fiveHourPercent: 0, reason: "not logged in" };
+
+  // Step 2: quota check (uses existing cache)
+  const quota = await fetchSubscriptionQuota(entry);
+  if (!quota.tokenValid) {
+    // Token read failed but auth status said OK — likely a 429 on the quota API.
+    // Give benefit of the doubt and let the run decide.
+    return { valid: true, fiveHourPercent: 0 };
+  }
+
+  // Check 5-hour session limit
+  if (quota.fiveHourPercent !== null && quota.fiveHourPercent >= 100) {
+    return { valid: false, fiveHourPercent: quota.fiveHourPercent, reason: "5-hour session exhausted" };
+  }
+
+  // Check weekly limit
+  const weeklyWindow = quota.windows.find(
+    (w) => w.label.toLowerCase().replace(/[^a-z0-9]+/g, "") === "currentweekallmodels",
+  );
+  if (weeklyWindow?.usedPercent != null && weeklyWindow.usedPercent >= 100) {
+    return { valid: false, fiveHourPercent: quota.fiveHourPercent ?? 0, reason: "weekly limit exhausted" };
+  }
+
+  return { valid: true, fiveHourPercent: quota.fiveHourPercent ?? 0 };
+}
+
+// ---------------------------------------------------------------------------
 // Quota fetching per subscription
 // ---------------------------------------------------------------------------
 
@@ -147,6 +232,12 @@ function extractFiveHourPercent(windows: QuotaWindow[]): number | null {
 }
 
 async function fetchSubscriptionQuota(entry: SubscriptionEntry): Promise<SubscriptionQuotaSnapshot> {
+  // Return cached data if still fresh
+  const cached = quotaCache.get(entry.id);
+  if (cached && Date.now() - cached.fetchedAt < QUOTA_CACHE_TTL_MS) {
+    return cached.snapshot;
+  }
+
   const token = await readTokenForConfigDir(entry.configDir);
   if (!token) {
     return {
@@ -162,7 +253,7 @@ async function fetchSubscriptionQuota(entry: SubscriptionEntry): Promise<Subscri
 
   try {
     const windows = await fetchClaudeQuota(token);
-    return {
+    const snapshot: SubscriptionQuotaSnapshot = {
       subscriptionId: entry.id,
       label: entry.label,
       configDir: entry.configDir,
@@ -170,15 +261,25 @@ async function fetchSubscriptionQuota(entry: SubscriptionEntry): Promise<Subscri
       fiveHourPercent: extractFiveHourPercent(windows),
       windows,
     };
+    quotaCache.set(entry.id, { snapshot, fetchedAt: Date.now() });
+    return snapshot;
   } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    const isRateLimited = message.includes("429");
+
+    // On rate limit, return last cached success if available (stale but useful)
+    if (isRateLimited && cached) {
+      return cached.snapshot;
+    }
+
     return {
       subscriptionId: entry.id,
       label: entry.label,
       configDir: entry.configDir,
-      tokenValid: false,
+      tokenValid: isRateLimited ? true : false,
       fiveHourPercent: null,
       windows: [],
-      error: err instanceof Error ? err.message : String(err),
+      error: message,
     };
   }
 }
@@ -209,67 +310,59 @@ export async function getAllSubscriptionQuotas(
 }
 
 // ---------------------------------------------------------------------------
-// Select the best subscription (lowest 5-hour usage)
+// Select the best subscription (time-based rotation + auth validation)
 // ---------------------------------------------------------------------------
 
 export async function selectBestSubscription(
   pool: SubscriptionEntry[],
+  excludeIds?: Set<string>,
 ): Promise<SubscriptionSelectionResult> {
-  const snapshots = await getAllSubscriptionQuotas(pool);
+  const enabled = pool.filter((e) => e.enabled && !(excludeIds?.has(e.id)));
 
-  if (snapshots.length === 0) {
+  if (enabled.length === 0) {
     return { ok: false, error: "no enabled subscriptions configured", earliestResetAt: null, allQuotas: [] };
   }
 
-  // Find the subscription with the lowest 5-hour usage that isn't at 100%
-  let best: { snapshot: SubscriptionQuotaSnapshot; entry: SubscriptionEntry } | null = null;
-  let earliestResetAt: string | null = null;
+  // Time-based rotation: switch subscription every 30 minutes.
+  // This spreads usage evenly and avoids hammering the quota API for all subs.
+  const rotationIndex = Math.floor(Date.now() / ROTATION_INTERVAL_MS) % enabled.length;
 
-  const enabledEntries = pool.filter((e) => e.enabled);
+  // Try each subscription starting from the rotation slot.
+  // Validate auth + quota before use — skip to next if not usable.
+  const skipReasons: string[] = [];
+  for (let offset = 0; offset < enabled.length; offset++) {
+    const index = (rotationIndex + offset) % enabled.length;
+    const entry = enabled[index]!;
 
-  for (let i = 0; i < snapshots.length; i++) {
-    const snap = snapshots[i]!;
-    const entry = enabledEntries[i]!;
-
-    // Collect earliest reset time from 5-hour windows for error reporting
-    const sessionWindow = snap.windows.find(
-      (w) => w.label.toLowerCase().replace(/[^a-z0-9]+/g, "") === "currentsession",
-    );
-    if (sessionWindow?.resetsAt) {
-      if (!earliestResetAt || sessionWindow.resetsAt < earliestResetAt) {
-        earliestResetAt = sessionWindow.resetsAt;
-      }
+    const result = await validateSubscription(entry);
+    if (result.valid) {
+      return {
+        ok: true,
+        selected: {
+          subscription: entry,
+          fiveHourPercent: result.fiveHourPercent,
+        },
+        allQuotas: [],
+      };
     }
-
-    // Skip subscriptions with invalid tokens or errors
-    if (!snap.tokenValid || snap.fiveHourPercent === null) continue;
-
-    // Skip subscriptions at 100%
-    if (snap.fiveHourPercent >= 100) continue;
-
-    // Pick the one with lowest usage
-    if (!best || snap.fiveHourPercent < best.snapshot.fiveHourPercent!) {
-      best = { snapshot: snap, entry };
-    }
-  }
-
-  if (!best) {
-    return {
-      ok: false,
-      error: "all subscriptions are exhausted or unavailable",
-      earliestResetAt,
-      allQuotas: snapshots,
-    };
+    skipReasons.push(`${entry.label}: ${result.reason}`);
   }
 
   return {
-    ok: true,
-    selected: {
-      subscription: best.entry,
-      fiveHourPercent: best.snapshot.fiveHourPercent!,
-    },
-    allQuotas: snapshots,
+    ok: false,
+    error: `all subscriptions unavailable (${skipReasons.join("; ")})`,
+    earliestResetAt: null,
+    allQuotas: [],
   };
+}
+
+// ---------------------------------------------------------------------------
+// Cache invalidation — call when a subscription fails at runtime
+// ---------------------------------------------------------------------------
+
+export function invalidateSubscriptionCache(subscriptionId: string): void {
+  quotaCache.delete(subscriptionId);
+  authCache.delete(subscriptionId);
 }
 
 // ---------------------------------------------------------------------------

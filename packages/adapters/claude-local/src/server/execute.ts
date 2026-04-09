@@ -29,6 +29,7 @@ import {
   describeClaudeFailure,
   detectClaudeLoginRequired,
   isClaudeMaxTurnsResult,
+  isClaudeRateLimitError,
   isClaudeUnknownSessionError,
 } from "./parse.js";
 import { resolveClaudeDesiredSkillNames } from "./skills.js";
@@ -36,6 +37,7 @@ import {
   loadSubscriptionPool,
   selectBestSubscription,
   findSubscriptionById,
+  invalidateSubscriptionCache,
 } from "./subscription-pool.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
@@ -666,6 +668,34 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
       );
       const retry = await runAttempt(null);
       return toAdapterResult(retry, { fallbackSessionId: null, clearSessionOnMissingSession: true });
+    }
+
+    // --- Subscription rotation retry on rate limit ---
+    // If the selected subscription hit its limit, invalidate its cache and
+    // retry with the next available subscription from the pool.
+    if (
+      selectedSubscriptionId &&
+      !initial.proc.timedOut &&
+      (initial.proc.exitCode ?? 0) !== 0 &&
+      isClaudeRateLimitError(initial.parsed)
+    ) {
+      invalidateSubscriptionCache(selectedSubscriptionId);
+      try {
+        const pool = await loadSubscriptionPool();
+        const nextSelection = await selectBestSubscription(pool, new Set([selectedSubscriptionId]));
+        if (nextSelection.ok) {
+          const nextSub = nextSelection.selected.subscription;
+          env.CLAUDE_CONFIG_DIR = nextSub.configDir;
+          await onLog(
+            "stdout",
+            `[paperclip] Subscription "${selectedSubscriptionId}" hit rate limit; rotating to "${nextSub.id}".\n`,
+          );
+          const retry = await runAttempt(null);
+          return toAdapterResult(retry, { fallbackSessionId: null });
+        }
+      } catch {
+        // Pool re-selection failed — return the original rate-limit result.
+      }
     }
 
     return toAdapterResult(initial, { fallbackSessionId: runtimeSessionId || runtime.sessionId });
