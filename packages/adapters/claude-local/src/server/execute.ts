@@ -685,10 +685,12 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     // --- Subscription rotation retry on rate limit ---
     // If the selected subscription hit its limit, invalidate its cache and
     // retry with the next available subscription from the pool.
+    // Claude CLI exits with code 0 when it streams a rate_limit_event
+    // (the streaming protocol "succeeded"), so we trust the parsed signal
+    // alone and do not gate on exitCode.
     if (
       selectedSubscriptionId &&
       !initial.proc.timedOut &&
-      (initial.proc.exitCode ?? 0) !== 0 &&
       isClaudeRateLimitError(initial.parsed)
     ) {
       invalidateSubscriptionCache(selectedSubscriptionId);
